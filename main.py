@@ -8,10 +8,6 @@ import sys
 from pathlib import Path
 from openai import OpenAI
 
-# The Minimal Loop: Call an LLM endpoint with registered tools,
-# parse tool calls from the response, execute them locally,
-# and append tool results back into the message array until the model finishes.
-
 WORKSPACE_ROOT = Path(__file__).resolve().parent
 MAX_STEPS = 15
 IGNORED_DIRS = {".git", ".venv", "__pycache__", "node_modules"}
