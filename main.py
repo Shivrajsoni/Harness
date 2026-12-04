@@ -1,3 +1,5 @@
+
+import hashlib
 import fnmatch
 import json
 import os
@@ -16,6 +18,31 @@ MAX_GREP_MATCHES = 100
 MAX_SHELL_OUTPUT_CHARS = 10_000
 DEFAULT_SHELL_TIMEOUT = 30
 MAX_SHELL_TIMEOUT = 120
+
+class FileCache:
+    def __init__(self) -> None:
+        self._seen: dict[tuple[str, int, int | None], tuple[str, int]] = {}
+
+    def check_or_store(
+        self, path: str, start: int, end: int | None, text: str, step: int
+    ) -> str | None:
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+        key = (path, start, end)
+
+        prev = self._seen.get(key)
+        if prev is not None and prev[0] == digest:
+            return f"[Skipped duplicate read of '{path}' ({start}-{end}); unchanged since step {prev[1]}]"
+
+        self._seen[key] = (digest, step)
+        return None
+
+    def invalidate(self, path: str) -> None:
+        for k in [k for k in self._seen if k[0] == path]:
+            del self._seen[k]
+    
+
+
+
 
 
 def load_env(path: Path = WORKSPACE_ROOT / ".env") -> None:
@@ -49,8 +76,13 @@ def _is_ignored(path: Path) -> bool:
     return any(part in IGNORED_DIRS for part in rel_parts) or path.name == ".env"
 
 
-def read_file(path: str) -> str:
-    """Read a UTF-8 text file inside the workspace root."""
+def read_file(path: str, start_line: int = 1, end_line: int | None = None) -> str:
+    """Read a line-numbered slice (up to 100 lines) of a UTF-8 file inside the workspace."""
+    if start_line < 1:
+        return "Error: start_line must be >= 1"
+    if end_line is not None and end_line < start_line:
+        return "Error: end_line must be >= start_line"
+
     target, err = _resolve_workspace_path(path)
     if err:
         return err
@@ -58,11 +90,23 @@ def read_file(path: str) -> str:
     if not target.is_file():
         return f"Error: file not found: {path}"
     try:
-        return target.read_text(encoding="utf-8")
+        lines = target.read_text(encoding="utf-8").splitlines()
     except UnicodeDecodeError:
         return f"Error: file is not valid UTF-8 text: {path}"
     except OSError as exc:
         return f"Error: could not read '{path}': {exc}"
+
+    total = len(lines)
+    if total == 0:
+        return f"{path} is empty (0 lines)."
+    if start_line > total:
+        return f"Error: start_line {start_line} exceeds file length ({total} lines)"
+
+    end = min(total, end_line if end_line is not None else start_line + 99, start_line + 99)
+    numbered = [f"{i}: {lines[i - 1]}" for i in range(start_line, end + 1)]
+    if end < total:
+        numbered.append(f"... ({total - end} more lines; call read_file with start_line={end + 1})")
+    return "\n".join(numbered)
 
 
 def write_file(path: str, content: str) -> str:
@@ -255,14 +299,22 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read the contents of a file inside the workspace.",
+            "description": "Read up to 100 line-numbered lines of a file inside the workspace.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
                         "description": "Relative path to the file (e.g. 'main.py').",
-                    }
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "1-based start line (default 1).",
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "Optional inclusive 1-based end line.",
+                    },
                 },
                 "required": ["path"],
                 "additionalProperties": False,
@@ -423,15 +475,49 @@ def run_tool(name: str, raw_arguments: str) -> str:
         return f"Error: invalid arguments for '{name}': {exc}"
 
 
+def compact_messages(messages: list[dict] , max_chars: int = 12_000) -> list[dict]:
+        """Shrink old large tool outputs only when history exceeds max_chars."""
+
+        copy = [dict(m) for m in messages]
+        total = sum(len(str(m.get("content") or "")) for m in copy)
+
+        if total <= max_chars:
+            return copy
+        
+
+        # Never mask the tool results from the most recent assistant turn
+        last_assistant = max(
+            (i for i, m in enumerate(copy) if m.get("role") == "assistant"),
+            default=0,
+        )
+
+        for i, msg in enumerate(copy):
+            if i >= last_assistant:
+                break
+
+            content = str(msg.get("content") or "")
+            if msg.get("role") == "tool" and len(content) > 300:
+                stub = "[earlier tool output compacted]"
+                msg["content"] = stub
+                total -= len(content) - len(stub)
+
+                if total <= max_chars:
+                    break
+        return copy
+
+
+
 def run_agent(prompt: str) -> str:
     load_env()
+
+    
 
     client = OpenAI(
         api_key="ollama",
         base_url="http://localhost:11434/v1",
     )
-
-
+    
+    file_cache = FileCache()
 
     messages: list[dict] = [
         {
@@ -448,7 +534,7 @@ def run_agent(prompt: str) -> str:
     for step in range(1, MAX_STEPS + 1):
         response = client.chat.completions.create(
             model="qwen2.5:3b",
-            messages=messages,
+            messages=compact_messages(messages),
             tools=TOOLS,
         )
 
@@ -467,6 +553,22 @@ def run_agent(prompt: str) -> str:
         for tool_call in assistant_msg.tool_calls:
             print(f"[step {step}] calling {tool_call.function.name}({tool_call.function.arguments})")
             result = run_tool(tool_call.function.name, tool_call.function.arguments)
+
+            if not result.startswith("Error:"):
+                args = json.loads(tool_call.function.arguments or "{}")
+                file_path = args.get("path", "")
+                if tool_call.function.name == "read_file":
+                    stub = file_cache.check_or_store(
+                        file_path,
+                        args.get("start_line", 1),
+                        args.get("end_line"),
+                        result,
+                        step,
+                    )
+                    if stub is not None:
+                        result = stub
+                elif tool_call.function.name in {"write_file", "edit_file"}:
+                    file_cache.invalidate(file_path)
             messages.append(
                 {
                     "role": "tool",
