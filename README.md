@@ -13,8 +13,11 @@ The goal of this project is to understand and engineer every layer of a modern c
 # 1. Start Ollama (recommended: set a wider context window than the 4k default)
 OLLAMA_CONTEXT_LENGTH=8192 ollama serve
 
-# 2. Run a one-shot task
-uv run main.py "read pyproject.toml and summarize the dependencies"
+# 2. Start the interactive REPL
+uv run cli.py
+
+# 3. Run the evaluation suite
+uv run evals.py
 ```
 
 ---

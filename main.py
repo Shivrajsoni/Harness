@@ -1,4 +1,3 @@
-
 import hashlib
 import fnmatch
 import json
@@ -18,6 +17,15 @@ MAX_GREP_MATCHES = 100
 MAX_SHELL_OUTPUT_CHARS = 10_000
 DEFAULT_SHELL_TIMEOUT = 30
 MAX_SHELL_TIMEOUT = 120
+MODEL_NAME = "qwen2.5:3b"
+SYSTEM_PROMPT = (
+    "You are a concise coding assistant operating inside a local workspace.\n"
+    "Rules:\n"
+    "1. Always inspect files with read_file, glob, or grep before answering or editing.\n"
+    "2. Use read_file with start_line/end_line for targeted sections instead of reading whole large files.\n"
+    "3. Prefer edit_file for targeted changes; only use write_file for new files or full rewrites.\n"
+    "4. Verify code changes with run_shell when appropriate, and never invent file contents or tool outputs."
+)
 
 class FileCache:
     def __init__(self) -> None:
@@ -76,12 +84,16 @@ def _is_ignored(path: Path) -> bool:
     return any(part in IGNORED_DIRS for part in rel_parts) or path.name == ".env"
 
 
-def read_file(path: str, start_line: int = 1, end_line: int | None = None) -> str:
+def read_file(path: str, start_line: int | None = 1, end_line: int | None = None) -> str:
     """Read a line-numbered slice (up to 100 lines) of a UTF-8 file inside the workspace."""
-    if start_line < 1:
-        return "Error: start_line must be >= 1"
-    if end_line is not None and end_line < start_line:
-        return "Error: end_line must be >= start_line"
+    if start_line is None:
+        start_line = 1
+    if isinstance(start_line, bool) or not isinstance(start_line, int) or start_line < 1:
+        return "Error: start_line must be an integer >= 1"
+    if end_line is not None and (
+        isinstance(end_line, bool) or not isinstance(end_line, int) or end_line < start_line
+    ):
+        return "Error: end_line must be an integer >= start_line"
 
     target, err = _resolve_workspace_path(path)
     if err:
@@ -252,13 +264,24 @@ def run_shell(command: str, timeout: int = DEFAULT_SHELL_TIMEOUT) -> str:
     """Execute a shell command in the workspace with process-group timeout cleanup."""
     if not command.strip():
         return "Error: command must not be empty"
-    if not isinstance(timeout, int) or timeout < 1 or timeout > MAX_SHELL_TIMEOUT:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, int)
+        or timeout < 1
+        or timeout > MAX_SHELL_TIMEOUT
+    ):
         return f"Error: timeout must be an integer between 1 and {MAX_SHELL_TIMEOUT} seconds"
+
+    # Ensure the active Python venv bin dir is on PATH so `python` works inside run_shell.
+    env = os.environ.copy()
+    venv_bin = str(Path(sys.executable).parent)
+    env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
 
     proc = subprocess.Popen(
         command,
         shell=True,
         cwd=WORKSPACE_ROOT,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -507,33 +530,11 @@ def compact_messages(messages: list[dict] , max_chars: int = 12_000) -> list[dic
 
 
 
-def run_agent(prompt: str) -> str:
-    load_env()
-
-    
-
-    client = OpenAI(
-        api_key="ollama",
-        base_url="http://localhost:11434/v1",
-    )
-    
-    file_cache = FileCache()
-
-    messages: list[dict] = [
-        {
-            "role": "system",
-            "content": (
-                "You are a helpful coding assistant operating inside a local workspace. "
-                "Inspect files before editing them, prefer edit_file for targeted changes, "
-                "and verify changes with run_shell when appropriate."
-            ),
-        },
-        {"role": "user", "content": prompt},
-    ]
-
+def run_agent_loop(client: OpenAI, messages: list[dict], file_cache: FileCache) -> str:
+    """Run tool-calling steps on an existing message list until the model answers."""
     for step in range(1, MAX_STEPS + 1):
         response = client.chat.completions.create(
-            model="qwen2.5:3b",
+            model=MODEL_NAME,
             messages=compact_messages(messages),
             tools=TOOLS,
         )
@@ -560,7 +561,7 @@ def run_agent(prompt: str) -> str:
                 if tool_call.function.name == "read_file":
                     stub = file_cache.check_or_store(
                         file_path,
-                        args.get("start_line", 1),
+                        args.get("start_line") or 1,
                         args.get("end_line"),
                         result,
                         step,
@@ -580,16 +581,10 @@ def run_agent(prompt: str) -> str:
     raise RuntimeError(f"Agent exceeded MAX_STEPS ({MAX_STEPS}) without a final response")
 
 
-def main() -> None:
-    prompt = " ".join(sys.argv[1:]).strip()
-    if not prompt:
-        prompt = input("Prompt: ").strip()
-    if not prompt:
-        print("Error: empty prompt", file=sys.stderr)
-        sys.exit(1)
-    answer = run_agent(prompt)
-    print(answer)
-
-
-if __name__ == "__main__":
-    main()
+def create_client() -> OpenAI:
+    """Load environment variables and initialize the local Ollama OpenAI client."""
+    load_env()
+    return OpenAI(
+        api_key="ollama",
+        base_url="http://localhost:11434/v1",
+    )
