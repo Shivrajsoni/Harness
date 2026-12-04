@@ -1,173 +1,137 @@
 # Harness
 
-A from-scratch, minimal-to-production **AI Coding Agent Harness** built in Python.  
-The goal of this project is to understand and engineer every layer of a modern coding agent (like Claude Code, Codex CLI, or Antigravity) from first principles—starting from a raw stateless tool-calling loop and evolving into a sandboxed, context-aware, observable, multi-agent runtime.
+A from-scratch **AI Coding Agent Harness** built in Python to learn and engineer every layer of a modern coding agent—from a minimal tool-calling loop to a production-grade CLI runtime.
 
 ---
 
-## 1. Quickstart (Current Setup)
+## 1. Quickstart
 
 **Requirements:** Python `>= 3.12`, [`uv`](https://docs.astral.sh/uv/), and local [Ollama](https://ollama.com/) with `qwen2.5:3b` pulled.
 
 ```bash
-# 1. Start Ollama (recommended: set a wider context window than the 4k default)
+# 1. Start Ollama with an 8k+ context window (default is 4096)
 OLLAMA_CONTEXT_LENGTH=8192 ollama serve
 
-# 2. Start the interactive REPL
+# 2. Start the interactive coding REPL
 uv run cli.py
 
-# 3. Run the evaluation suite
+# 3. Run the evaluation suite (use -v to inspect tool calls)
 uv run evals.py
+uv run evals.py -v qwen2.5:3b
+uv run evals.py qwen2.5:3b qwen3-vl:4b llama3.2:3b
 ```
 
 ---
 
-## 2. Current Scenario Analysis
+## 2. Current Architecture (What Exists Today)
 
-Everything currently lives in a single file: [`main.py`](main.py) (~493 lines), using the `openai` SDK pointed at Ollama's OpenAI-compatible Chat Completions endpoint (`http://localhost:11434/v1`, model `qwen2.5:3b`).
+The codebase is organized into three focused files:
 
-### What Is Implemented Today (Phase 0 Baseline)
-- **Stateless Agent Loop (`run_agent`)**: Bounded `MAX_STEPS = 15` loop sending `messages[]` + `TOOLS` JSON schemas, preserving `assistant` `tool_calls`, executing tools locally, and appending `role: "tool"` observations back into `messages[]`.
-- **Workspace Path Sandboxing (`_resolve_workspace_path`)**: Resolves paths against `WORKSPACE_ROOT`, blocks `../` and symlink escapes via `is_relative_to`, blocks `.env` access in file tools, and skips noisy directories (`.git`, `.venv`, `__pycache__`, `node_modules`).
-- **Six Core Tools**:
-  - `read_file(path)` — UTF-8 file reader.
-  - `write_file(path, content)` — Creates parent directories and overwrites UTF-8 files.
-  - `edit_file(path, old_text, new_text)` — Strict single-occurrence search-and-replace (refuses ambiguous `>1` matches).
-  - `glob(pattern, path)` — Workspace file discovery capped at `200` results.
-  - `grep(pattern, path, glob_filter)` — Regex search returning `path:line:text`, capped at `100` matches.
-  - `run_shell(command, timeout)` — Subprocess execution isolated in a POSIX session (`start_new_session=True`) with escalated process-group teardown (`SIGTERM` $\to$ 2s grace $\to$ `SIGKILL`), output truncation (`10,000` chars), and structured JSON (`exit_code`, `timed_out`, `stdout`, `stderr`).
-- **Safe Dispatch (`run_tool`)**: Validates tool existence, JSON decoding, and argument types, returning errors as strings so the model can self-correct instead of crashing the loop.
-
-### Critical Gaps & What Is Left Out
-
-| Area | Current State | Why It Matters / Failure Mode |
+| File | Role | Key Components |
 | :--- | :--- | :--- |
-| **Context & Token Budgeting** | `read_file` dumps entire files without line numbers; no history compaction. | Because Chat Completions is stateless, every step re-sends the entire `messages[]` array ($O(N^2)$ token growth). Reading a 500-line file (~4k tokens) overflows cloud TPM limits (`413`/`429` on Groq) and silently truncates system prompts/tool schemas under Ollama's default `num_ctx`. |
-| **Security & Permissions** | `run_shell` executes any command with full host user permissions (`shell=True`). | File tools block `.env` and `../`, but `run_shell("cat .env")` or `run_shell("rm -rf ...")` bypasses Python path checks completely. No human approval gate or OS sandbox exists. |
-| **Codebase Structure** | Monolithic 493-line `main.py` hardcoded to Ollama `qwen2.5:3b`. | Hard to swap providers (Ollama, Groq, Anthropic, OpenAI), unit-test components in isolation, or extend tools cleanly. |
-| **UX & Session State** | One-shot CLI (`sys.argv` / single `input()`); no streaming. | User sees no output while the model generates; no multi-turn REPL, no session persistence/resume, and no project instructions loader (`AGENTS.md`). |
-| **Reliability & Verification** | No retries, no git checkpoints, no automated tests. | A bad `edit_file` or `write_file` cannot be rolled back automatically; no test suite or eval benchmark exists to measure whether prompt/tool changes actually improve success rate. |
-| **Advanced Harness Features** | Single agent loop, flat tool list. | No sub-agents for isolating noisy exploration, no AST/symbol indexing, and no MCP (Model Context Protocol) support. |
+| [`main.py`](main.py) | **Agent Engine & Tools** | `SYSTEM_PROMPT`, `FileCache`, `compact_messages`, `run_agent_loop`, `create_client`, `run_tool`, and 6 tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `run_shell`). |
+| [`cli.py`](cli.py) | **Interactive REPL** | `Session` (`messages` + `file_cache`), `run_turn` (with `Ctrl-C` atomic rollback), slash commands (`/help`, `/new`, `/stats`, `/exit`). |
+| [`evals.py`](evals.py) | **Model Benchmarks** | 5 isolated `TemporaryDirectory` eval cases (`1_read_line`, `2_grep_locate`, `3_edit_fix_bug`, `4_write_and_run`, `5_ambiguous_edit`) graded on actual disk/execution outcomes. |
+
+### Completed So Far
+- [x] **Core tool loop (`run_agent_loop`)**: Bounded `MAX_STEPS = 15` loop handling `tool_calls` $\to$ `role: "tool"` observations.
+- [x] **Six core tools**:
+  - `read_file(path, start_line, end_line)` — line-numbered reads capped at 100 lines with pagination hints.
+  - `write_file(path, content)` — creates parent dirs and writes UTF-8 files.
+  - `edit_file(path, old_text, new_text)` — strict single-match search-and-replace (rejects `0` or `>1` matches).
+  - `glob(pattern, path)` & `grep(pattern, path, glob_filter)` — capped workspace search skipping `.git`, `.venv`, `__pycache__`, `node_modules`, and `.env`.
+  - `run_shell(command, timeout)` — POSIX session isolation (`start_new_session=True`), `SIGTERM` $\to$ `SIGKILL` process-group timeout cleanup, `.venv` `PATH` injection, and head+tail output truncation.
+- [x] **Context hygiene v1**: `FileCache` (skips duplicate unchanged `(path, start, end)` reads, invalidates on write/edit) + `compact_messages` (masks stale tool outputs past `12_000` chars while preserving `tool_call_id` pairing).
+- [x] **Interactive REPL v1**: Multi-turn `Session` in [`cli.py`](cli.py) with clean `Ctrl-C` turn cancellation.
+- [x] **Starter evals**: Reproducible local benchmark in [`evals.py`](evals.py) (`qwen2.5:3b` currently scores `3/5` baseline).
+
+### What Is Still Missing
+- **UI/UX**: No token streaming (`stream=True`), no color/diff previews, no input history/multiline editing, no session save/resume.
+- **Security**: `run_shell` runs with full host user privileges and no confirmation prompt; `.env` is blocked in Python file tools, not in shell commands.
+- **Tools**: No git inspection (`git_status`, `git_diff`), no directory tree (`list_dir`), no `delete_file`/`move_file`, no multi-hunk patching, no background processes.
+- **Production Structure & Reliability**: Still hardcoded to local Ollama; no `429`/retry backoff, no `AGENTS.md` project memory, no JSONL trace logs, and no `pytest` unit test suite.
 
 ---
 
-## 3. Sequence-Wise Roadmap to a Complete Harness
+## 3. Sequence-Wise Roadmap to a Production Harness
 
-The build order matters: **context control and safety come before UX and multi-agent complexity**, because an agent that overflows its context or runs unguarded shell commands cannot be trusted in longer workflows.
-
-```text
-Phase 1: Context & Token Hygiene     (Stop context overflow & blind edits)
-   │
-   ▼
-Phase 2: Safety & Permission Layer   (Gate destructive actions & sandbox shell)
-   │
-   ▼
-Phase 3: Modular Architecture        (Decouple providers, tools, loop, and CLI)
-   │
-   ▼
-Phase 4: Interactive UX & Memory     (Streaming, multi-turn REPL, AGENTS.md, git)
-   │
-   ▼
-Phase 5: Observability & Evals       (Traces, cost/latency metrics, pytest + evals)
-   │
-   ▼
-Phase 6: Advanced Capabilities       (Sub-agents, MCP, AST repo-map, parallel tools)
-```
+Build in this order: **UX visibility $\to$ security boundaries $\to$ richer tools $\to$ modular architecture $\to$ observability/tests $\to$ scale**.
 
 ---
 
-## 4. Detailed Sequence-Wise TODO Plan
+### Step 1 — Interactive UI/UX & Streaming (Next Target)
+*Goal: Make the terminal feel responsive, readable, and forgiving.*
 
-### Phase 1 — Context & Token Hygiene (Immediate Priority)
-*Goal: Keep prompts accurate, minimal, and bounded regardless of repository size or step count.*
-
-- [ ] **Paginated, line-numbered `read_file`**
-  - Add `start_line` (default `1`) and `end_line` parameters to `read_file` and its JSON Schema.
-  - Format output with `1: <line>` prefixes and cap each read (e.g., `120` lines / `5,000` chars) with a footer telling the model how to request the next slice.
-- [ ] **Context compaction & stale tool-output eviction**
-  - Deduplicate identical repeated read-only tool calls (`read_file`, `glob`, `grep`) so only the latest result remains in `messages[]`.
-  - Add token/char budget tracking: replace older `role: "tool"` payloads with short tombstones while preserving `tool_call_id` pairing invariants.
-  - Add optional LLM-driven conversation summarization when total history crosses a high-water mark (e.g., 70% of `num_ctx`).
-- [ ] **Smart truncation & `.gitignore` awareness**
-  - Update `_truncate_output` to preserve head + tail (where stack traces live) for `run_shell` and `grep`.
-  - Respect `.gitignore` patterns in `glob` and `grep` so build artifacts (`dist/`, `target/`, `build/`) don't pollute search results.
+- **How to approach it:**
+  1. **Decouple engine output from `print()`**: Pass callbacks (e.g., `on_text_delta`, `on_tool_call`, `on_tool_result`) into `run_agent_loop` so [`main.py`](main.py) stays UI-agnostic.
+  2. **Stream tokens & reassemble `tool_calls`**: Use `stream=True` and accumulate partial `delta.tool_calls` by `tc.index` before executing `run_tool`.
+  3. **Upgrade terminal readability**: Use ANSI colors (or `rich` / `prompt_toolkit`) to show live spinners while waiting, syntax-highlighted diffs on `edit_file`, and arrow-key command history.
+- **TODOs:**
+  - [ ] Add `stream=True` token streaming + fragmented `tool_calls` assembler.
+  - [ ] Add colored output, unified diff preview for `edit_file`/`write_file`, and a waiting spinner.
+  - [ ] Add `/model <name>`, `/diff`, `/undo`, and `/compact` slash commands in [`cli.py`](cli.py).
+  - [ ] Persist sessions to `.harness/sessions/<id>.json` with `--resume`.
 
 ---
 
-### Phase 2 — Safety, Approvals & OS Sandboxing
-*Goal: Ensure the agent cannot silently destroy files, leak secrets, or run hazardous commands.*
+### Step 2 — Security, Permissions & Sandboxing
+*Goal: Prevent accidental file destruction, secret leaks, and unsafe shell commands.*
 
-- [ ] **Human-in-the-Loop (HITL) approval policy**
-  - Classify tools by risk tier: `read` (`read_file`, `glob`, `grep`), `write` (`write_file`, `edit_file`), and `exec` (`run_shell`).
-  - Prompt `[y/N/always]` in the terminal before running `exec` (and optionally `write`) tools, with a `--yes` / auto-approve flag for trusted sandboxed runs.
-- [ ] **Command classification & guardrails for `run_shell`**
-  - Maintain a denylist / high-risk detector (e.g., `rm -rf`, `sudo`, `curl | sh`, `git push --force`, reading `.env`/SSH keys).
-  - Strip sensitive environment variables (e.g., `GROQ_API_KEY`, `OPENAI_API_KEY`) from the child environment passed to `subprocess.Popen(..., env=sanitized_env)`.
-- [ ] **OS-level sandboxing**
-  - Wrap `run_shell` execution in a platform sandbox (`sandbox-exec` / Seatbelt profile on macOS, `bubblewrap` / namespaces or Docker container on Linux) restricting writes to `WORKSPACE_ROOT` and optionally disabling network access.
-- [ ] **Pre-edit snapshots / Git safety**
-  - Record file state (or create lightweight git stash/shadow commits) before mutations so users can run `/undo` or `git diff` cleanly after an agent run.
-
----
-
-### Phase 3 — Modular Architecture & Provider Abstraction
-*Goal: Break the 493-line monolith into clean, testable modules and support any LLM backend.*
-
-- [ ] **Refactor into a Python package (`src/harness/`)**
-  - `providers/` — Unified interface (`ModelProvider.complete(...)` / `.stream(...)`) with adapters for Ollama, Groq, OpenAI, and Anthropic (native `tool_use` / `tool_result` blocks).
-  - `tools/` — Self-registering `@tool` decorator that auto-generates JSON Schemas from Python type hints and docstrings (eliminating drift between function signatures and `TOOLS`).
-  - `loop.py` — Pure agent state machine decoupled from `print()`/`input()` I/O via event callbacks (`OnTextDelta`, `OnToolCall`, `OnToolResult`, `OnApprovalRequest`).
-  - `config.py` — Runtime configuration via CLI flags, `.env`, and project config (`harness.toml`).
-- [ ] **Resilient provider transport**
-  - Configurable retries with exponential backoff + `Retry-After` handling for `429` rate limits and transient `5xx` errors.
-  - Explicit `APIConnectionError` diagnostics and configurable `max_completion_tokens` / `temperature` / `num_ctx`.
-- [ ] **Remove unused dependencies or align `pyproject.toml`**
-  - Clean up dependencies (e.g., either use `httpx` directly for a raw HTTP client, or keep `openai` + add `pytest` in `[dependency-groups]` dev).
+- **How to approach it:**
+  1. **Risk-tier permissions**: Tag every tool as `read` (auto-run), `write` (`write_file`, `edit_file`), or `exec` (`run_shell`). Prompt `[y/N/always]` before `exec` (and optionally `write`), with a `--yes` flag for automated evals.
+  2. **Environment & command hygiene**: Strip sensitive keys from `run_shell`'s `env`, flag high-risk patterns (`rm -rf`, `sudo`, `curl | sh`, `git push --force`), and respect `.gitignore` in `glob`/`grep`.
+  3. **OS-level isolation & undo**: Run `run_shell` inside macOS `sandbox-exec` (or Docker/Linux namespaces) restricting writes to `WORKSPACE_ROOT`, and snapshot edited files so `/undo` can always revert.
+- **TODOs:**
+  - [ ] Add tool risk tiers + interactive `[y/N/always]` approval gate before `run_shell` / file writes.
+  - [ ] Strip secret env vars (`*_API_KEY`, `*_TOKEN`) from `run_shell` subprocesses.
+  - [ ] Add pre-edit file snapshots (or lightweight git backups) to power `/undo`.
+  - [ ] Wrap `run_shell` in an OS sandbox (`sandbox-exec` on macOS / container on Linux).
 
 ---
 
-### Phase 4 — Interactive UX, Memory & Developer Workflow
-*Goal: Turn the one-shot script into a pleasant, stateful CLI coding assistant.*
+### Step 3 — Expanding the Toolbelt
+*Goal: Give the agent the right primitives so small models solve tasks in fewer steps.*
 
-- [ ] **Token & tool-call streaming**
-  - Stream assistant tokens (`stream=True`) in real time while assembling partial `tool_calls` JSON deltas cleanly.
-- [ ] **Multi-turn REPL & slash commands**
-  - Persistent interactive loop maintaining conversation state across user prompts.
-  - Built-in slash commands: `/help`, `/clear`, `/compact`, `/model <name>`, `/diff`, `/undo`, `/exit`.
-- [ ] **Session persistence & resume**
-  - Save conversation trajectories to `.harness/sessions/<id>.json` (or SQLite) so sessions can be listed and resumed (`uv run main.py --resume <id>`).
-- [ ] **Project instruction & memory injection**
-  - Automatically discover and inject `AGENTS.md` / `HARNESS.md` (and git branch/status summary) into the system prompt at session start.
-- [ ] **Multi-file editing & verification tools**
-  - Add `git_status`, `git_diff`, and a `patch` / multi-hunk `edit_file` mode to reduce round-trips on multi-line refactors.
-  - Optional background process manager (`start_background`, `read_logs`, `stop_process`) for dev servers and watchers.
+- **How to approach it:** Keep schemas crisp and minimal—every extra tool consumes context tokens on every turn. Group related actions cleanly and enforce the same `_resolve_workspace_path` sandbox everywhere.
+- **TODOs:**
+  - [ ] **Git tools**: `git_status`, `git_diff`, `git_log` (read-only awareness of repo changes).
+  - [ ] **Filesystem tools**: `list_dir(path, depth)` (compact tree view), `delete_file`, `move_file`.
+  - [ ] **Better editing**: Multi-hunk `edit_file` (or unified `apply_patch`) + clearer error hints when `old_text` matches multiple times (targeting `5_ambiguous_edit`).
+  - [ ] **Background processes**: `start_process` / `read_process_logs` / `stop_process` for dev servers and test watchers.
+  - [ ] **Web/Docs tool (optional)**: `fetch_url` (HTML-to-markdown, domain/SSRF checks) for reading external docs.
 
 ---
 
-### Phase 5 — Observability, Testing & Evaluation Harness
-*Goal: Measure reliability scientifically instead of guessing.*
+### Step 4 — Modular Architecture & Multi-Provider Support
+*Goal: Move from 3 scripts to a clean package that works with Ollama, Groq, OpenAI, and Anthropic.*
 
-- [ ] **Structured trajectory logging**
-  - Emit per-run JSONL traces (`.harness/logs/<run_id>.jsonl`) capturing prompt, model, step number, tool arguments, tool latency, token counts (`prompt_tokens`, `completion_tokens`), and finish reason.
-- [ ] **Unit & integration test suite (`pytest`)**
-  - Deterministic tests for every tool (`_resolve_workspace_path` symlink escapes, `edit_file` ambiguity, `run_shell` orphan process-group cleanup, compaction invariants).
-  - Mocked provider tests verifying multi-step tool loops, malformed JSON recovery, and retry logic.
-- [ ] **Automated agent eval benchmark**
-  - Build a small suite of 10–20 reproducible coding tasks (fix a bug, add a test, refactor a function, run `pytest` to verify) in temporary git worktrees.
-  - Compare models (`qwen2.5:3b` vs `qwen3-vl:4b` vs `llama3.2:3b` vs cloud models) on **pass rate, average steps, wall-clock time, and total tokens**.
+- **How to approach it:** Define a thin `Provider` interface returning a normalized response (`text`, `tool_calls`, `usage`), auto-generate JSON schemas from Python type hints + docstrings (so code and `TOOLS` never drift), and inject project rules (`AGENTS.md`) at session start.
+- **TODOs:**
+  - [ ] Reorganize into `src/harness/` (`providers/`, `tools/`, `loop.py`, `session.py`, `cli.py`).
+  - [ ] Support multiple backends (`--provider ollama|groq|openai|anthropic`) via env/config.
+  - [ ] Add retry/backoff for `429` rate limits and transient `5xx` errors + `max_completion_tokens` caps.
+  - [ ] Auto-load `AGENTS.md` (and current git branch/status) into `SYSTEM_PROMPT`.
+  - [ ] Add LLM-based summary compaction when `compact_messages` hits a high-water mark (e.g., 75% of `num_ctx`).
 
 ---
 
-### Phase 6 — Advanced Agent Capabilities
-*Goal: Handle large repositories, external integrations, and long-horizon tasks.*
+### Step 5 — Observability, Testing & Stronger Evals
+*Goal: Debug failures fast and measure every harness change with numbers.*
 
-- [ ] **Sub-agent delegation (`invoke_subagent`)**
-  - Spawn isolated child loops (with read-only tools and their own fresh `messages[]`) for broad codebase exploration so noisy search history never pollutes the main editor's context.
-- [ ] **Parallel tool execution**
-  - When a model emits multiple independent read-only `tool_calls` in one turn, execute them concurrently (`ThreadPoolExecutor` / `asyncio.gather`) while keeping `messages[]` ordering deterministic.
-- [ ] **AST / Repo-Map indexing**
-  - Use `tree-sitter` (or Python's `ast` module) to generate a compact symbol map (classes, functions, signatures) injected upfront so the agent navigates large repos in fewer `glob`/`grep` turns.
-- [ ] **MCP (Model Context Protocol) client**
-  - Connect external MCP servers (stdio / SSE) to dynamically discover and register third-party tools (databases, docs, browser, GitHub) into `TOOL_REGISTRY`.
-- [ ] **Planning & self-verification loop**
-  - Optional Plan-then-Execute mode (`read` + `grep` $\to$ user-approved plan $\to$ `edit` $\to$ `run_shell` test verification before final answer).
+- **How to approach it:** Log every turn as structured JSONL (never rely only on terminal prints), maintain a fast deterministic `pytest` suite (0 LLM calls), and expand [`evals.py`](evals.py) to track `Pass@k`, token usage, and failure reasons.
+- **TODOs:**
+  - [ ] Emit JSONL run traces to `.harness/logs/<run_id>.jsonl` (step, tool, args, duration, token `usage`).
+  - [ ] Add `pytest` unit tests for all tools, path-escape checks, `FileCache`, `compact_messages`, and mocked loops.
+  - [ ] Upgrade [`evals.py`](evals.py) with `Pass@k` trials, token/latency summaries, and 10–15 multi-file coding tasks.
+
+---
+
+### Step 6 — Advanced Agent Capabilities
+*Goal: Handle large codebases and long-horizon tasks reliably.*
+
+- **How to approach it:** Keep the main context clean by delegating noisy exploration to child agents, parallelizing safe reads, and indexing code symbols upfront.
+- **TODOs:**
+  - [ ] **Sub-agents (`invoke_subagent`)**: Spawn isolated read-only child loops for codebase search so noise stays out of the main session.
+  - [ ] **Parallel tool execution**: Run multiple read-only `tool_calls` from a single turn concurrently while preserving deterministic `messages[]` order.
+  - [ ] **AST / Repo-Map**: Generate a compact function/class signature index (`ast` / `tree-sitter`) to cut `glob`/`grep` turns.
+  - [ ] **MCP client**: Connect external Model Context Protocol servers (stdio/SSE) to dynamically load third-party tools.
